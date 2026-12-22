@@ -1,0 +1,559 @@
+--[[
+	สคริปขี้กาก • SUWANA (VEXORA_VX 1:1 Edition)
+	Universal Executor + Full Verified Suwana APIs
+	Architecture: Modular ;(...)() blocks (< 120 locals per scope)
+]]
+
+if not game:IsLoaded() then
+	pcall(function() game.Loaded:Wait() end)
+end
+
+-- Shut down any prior instance (both KGK & VEXORA_VX) cleanly before initializing
+do
+	local function callStop(fn)
+		if typeof(fn) == "function" then pcall(fn) end
+	end
+	callStop(_G.__KIGAK_V11_GATE_STOP)
+	callStop(_G.__VX_SUWANA_STOP)
+	callStop(_G.__KIGAK_SUWANA_SHUTDOWN)
+	task.wait(0.08)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local PathfindingService = game:GetService("PathfindingService")
+local Lighting = game:GetService("Lighting")
+local CollectionService = game:GetService("CollectionService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local StarterGui = game:GetService("StarterGui")
+
+local lp = Players.LocalPlayer
+if not lp then
+	lp = Players:GetPropertyChangedSignal("LocalPlayer") and Players.LocalPlayer or Players:GetPlayers()[1]
+end
+
+-- Shared State Container (avoids hitting Luau 200 local limit)
+local S = {
+	alive = true,
+	conns = {},
+	threads = {},
+	cleanup = {},
+	guiRefs = {},
+	espFolder = nil,
+	mode = nil,
+	status = "กำลังโหลด 100%  -  พร้อมใช้งาน",
+	lang = "TH",
+	R = {},
+	State = {
+		status = "พร้อมใช้งาน",
+		money = 0,
+		eating = false,
+		bag = {},
+		bagCap = 50,
+		travelBusy = false,
+		travelCancel = false,
+		travelGoal = nil,
+		lastFarmPos = nil,
+		dayModePaused = false,
+		merchantPaused = false,
+		pretaDmg = {},
+		tigerSeen = {},
+		KeyVerified = false,
+		KeyExpiresAt = 0,
+	},
+	Inv = {
+		bag = {},
+		cap = 50,
+		at = 0,
+	},
+	ModeFns = {},
+	Fish = {
+		auto = {},
+		sell = {},
+		boat = {},
+	},
+	Croc = {
+		step = 0,
+		nextAt = 0,
+		moving = false,
+		reloadUntil = 0,
+	},
+	Aim = {
+		bound = false,
+		target = nil,
+		targetPos = nil,
+	},
+	MineFx = {
+		denyAt = 0,
+		fullAt = 0,
+		qty = 0,
+		full = false,
+		ores = {},
+	},
+	VUI = {},
+	Cfg = {},
+	POIS = {},
+}
+
+function S.trackConn(c)
+	if c then table.insert(S.conns, c) end
+	return c
+end
+
+function S.spawnLoop(fn)
+	local co = task.spawn(function()
+		while S.alive do
+			local ok = pcall(fn)
+			if not ok and S.alive then
+				task.wait(0.5)
+			end
+			if not S.alive then break end
+		end
+	end)
+	table.insert(S.threads, co)
+	return co
+end
+
+-- =========================================================================
+-- 1. UNIVERSAL EXECUTOR API WRAPPERS (typeof + pcall + fallbacks)
+-- =========================================================================
+local Exec = {}
+S.Exec = Exec
+
+do
+	local function getFn(name)
+		local ok, val = pcall(function()
+			local g = typeof(getgenv) == "function" and getgenv() or _G
+			return (type(g) == "table" and g[name]) or _G[name]
+		end)
+		if ok and typeof(val) == "function" then return val end
+		return nil
+	end
+
+	Exec.getgenv = function()
+		local fn = typeof(getgenv) == "function" and getgenv
+		if fn then
+			local ok, res = pcall(fn)
+			if ok and type(res) == "table" then return res end
+		end
+		return _G
+	end
+
+	Exec.gethui = function()
+		local fn = getFn("gethui")
+		if fn then
+			local ok, res = pcall(fn)
+			if ok and typeof(res) == "Instance" then return res end
+		end
+		local okC, cg = pcall(function() return game:GetService("CoreGui") end)
+		if okC and typeof(cg) == "Instance" then return cg end
+		return lp and lp:FindFirstChildOfClass("PlayerGui")
+	end
+
+	Exec.getUiParent = function()
+		local okP, pg = pcall(function() return lp:WaitForChild("PlayerGui", 5) end)
+		if okP and typeof(pg) == "Instance" then return pg end
+		return Exec.gethui()
+	end
+
+	Exec.isfile = getFn("isfile")
+	Exec.readfile = getFn("readfile")
+	Exec.writefile = getFn("writefile")
+	Exec.isfolder = getFn("isfolder")
+	Exec.makefolder = getFn("makefolder")
+
+	function Exec.ensureFolder(path)
+		if Exec.makefolder and (not Exec.isfolder or not pcall(Exec.isfolder, path)) then
+			pcall(Exec.makefolder, path)
+		elseif Exec.makefolder and Exec.isfolder then
+			local ok, has = pcall(Exec.isfolder, path)
+			if ok and not has then pcall(Exec.makefolder, path) end
+		end
+	end
+
+	function Exec.readFileSafe(path)
+		if not Exec.readfile then return nil end
+		if Exec.isfile then
+			local okE, ex = pcall(Exec.isfile, path)
+			if not okE or not ex then return nil end
+		end
+		local ok, data = pcall(Exec.readfile, path)
+		if ok and type(data) == "string" then return data end
+		return nil
+	end
+
+	function Exec.writeFileSafe(path, data)
+		if not Exec.writefile then return false end
+		local dir = path:match("^(.+)/[^/]+$")
+		if dir then Exec.ensureFolder(dir) end
+		local ok = pcall(Exec.writefile, path, data)
+		return ok
+	end
+
+	Exec.fireproximityprompt = getFn("fireproximityprompt")
+	function Exec.triggerPrompt(prompt)
+		if not prompt or not prompt:IsA("ProximityPrompt") then return false end
+		local hd = tonumber(prompt.HoldDuration) or 0
+		if hd >= 0.4 then
+			local okHold = pcall(function()
+				prompt:InputHoldBegin()
+				local t0 = tick()
+				while prompt.Parent and prompt.Enabled and tick() - t0 < (hd + 0.15) do
+					task.wait(0.05)
+				end
+				prompt:InputHoldEnd()
+			end)
+			if okHold then return true end
+		end
+		if Exec.fireproximityprompt then
+			local ok = pcall(Exec.fireproximityprompt, prompt)
+			if ok then return true end
+		end
+		local okHold = pcall(function()
+			prompt:InputHoldBegin()
+			task.wait(math.max(hd, 0.05) + 0.05)
+			prompt:InputHoldEnd()
+		end)
+		return okHold
+	end
+
+	local fnM1Down = getFn("mouse1press")
+	local fnM1Up = getFn("mouse1release")
+	local okVIM, VIM = pcall(function() return game:GetService("VirtualInputManager") end)
+	function Exec.mouse1(down)
+		if down then
+			if fnM1Down and pcall(fnM1Down) then return true end
+			if okVIM and VIM then
+				pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, true, game, 1) end)
+				return true
+			end
+		else
+			if fnM1Up and pcall(fnM1Up) then return true end
+			if okVIM and VIM then
+				pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, false, game, 1) end)
+				return true
+			end
+		end
+		return false
+	end
+
+	Exec.getconnections = getFn("getconnections")
+	Exec.firesignal = getFn("firesignal")
+	Exec.hookmetamethod = getFn("hookmetamethod")
+	Exec.getnamecallmethod = getFn("getnamecallmethod")
+	Exec.checkcaller = getFn("checkcaller")
+	Exec.setfpscap = getFn("setfpscap")
+
+	function Exec.setclipboard(str)
+		local s = tostring(str or "")
+		local fn = getFn("setclipboard") or getFn("toclipboard")
+		if fn and pcall(fn, s) then return true end
+		local clipTbl = Exec.getgenv().Clipboard or _G.Clipboard
+		if type(clipTbl) == "table" and typeof(clipTbl.set) == "function" then
+			if pcall(clipTbl.set, s) then return true end
+		end
+		return false
+	end
+
+	local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	function Exec.b64Encode(data)
+		data = tostring(data or "")
+		local out = {}
+		for i = 1, #data, 3 do
+			local b1 = string.byte(data, i) or 0
+			local b2 = string.byte(data, i + 1)
+			local b3 = string.byte(data, i + 2)
+			local n = b1 * 65536 + (b2 or 0) * 256 + (b3 or 0)
+			out[#out + 1] = string.sub(B64_CHARS, math.floor(n / 262144) % 64 + 1, math.floor(n / 262144) % 64 + 1)
+			out[#out + 1] = string.sub(B64_CHARS, math.floor(n / 4096) % 64 + 1, math.floor(n / 4096) % 64 + 1)
+			out[#out + 1] = b2 and string.sub(B64_CHARS, math.floor(n / 64) % 64 + 1, math.floor(n / 64) % 64 + 1) or "="
+			out[#out + 1] = b3 and string.sub(B64_CHARS, n % 64 + 1, n % 64 + 1) or "="
+		end
+		return table.concat(out)
+	end
+
+	function Exec.b64Decode(s)
+		local lut = {}
+		for i = 1, #B64_CHARS do lut[string.sub(B64_CHARS, i, i)] = i - 1 end
+		s = tostring(s or ""):gsub("[^%w%+%/%=]", "")
+		local out = {}
+		for i = 1, #s, 4 do
+			local a = lut[string.sub(s, i, i)] or 0
+			local b = lut[string.sub(s, i + 1, i + 1)] or 0
+			local cch = string.sub(s, i + 2, i + 2)
+			local dch = string.sub(s, i + 3, i + 3)
+			local c = lut[cch] or 0
+			local d = lut[dch] or 0
+			out[#out + 1] = string.char(a * 4 + math.floor(b / 16))
+			if cch ~= "=" then out[#out + 1] = string.char((b % 16) * 16 + math.floor(c / 4)) end
+			if dch ~= "=" then out[#out + 1] = string.char((c % 4) * 64 + d) end
+		end
+		return table.concat(out)
+	end
+
+	function Exec.newDrawing(kind)
+		local drw = Exec.getgenv().Drawing or _G.Drawing
+		if type(drw) == "table" and typeof(drw.new) == "function" then
+			local ok, obj = pcall(drw.new, kind)
+			if ok and obj then return obj end
+		end
+		return nil
+	end
+end
+
+-- =========================================================================
+-- 2. COMPLETE CONFIG & PERSISTENCE (100% VEXORA_VX Keys + Defaults)
+-- =========================================================================
+do
+	local DefaultOres = {
+		copper = true, iron = true, gold = false, diamond = false, emerald = false,
+		chad = true, ruby = true, sapphire = true, leklai = true, nagagem = true,
+	}
+	local DefaultUsedCodes = {
+		["RELEASE"] = true, ["SORRY"] = true, ["1KPLAYER"] = true, ["10KVISITS"] = true,
+		["BETAGAME"] = true, ["100KVISITS"] = true, ["SHUTDOWN"] = true, ["100KMONEY"] = true,
+		["UPDATE1"] = true, ["IMSORRYAIYA"] = true, ["SORRYSLOW"] = true, ["1000JOINS"] = true,
+		["SORRYX2"] = true, ["99REROLL"] = true, ["DEMONHORSE"] = true, ["ILOVEAIYA"] = true,
+		["SORRYAIYA2"] = true,
+	}
+
+	local Defaults = {
+		CrocFight = false, HuntBoar = false, HuntTiger = false, HuntPreta = false,
+		TigerWatch = true, CrocMove = true, CrocBreak = true, AutoReload = true,
+		CrocWeapon = "Auto", CrocRadius = 60, CrocFleeHp = 45, SpellChain = false,
+		InvisKeep = false, AutoSpell = false, AutoSpellAlways = false, AutoSpellTransform = false,
+		AutoMeditate = false, MeditateZone = "lv3", AutoTrain = true,
+		AutoFish = false, AutoFishCast = true, FishRod = "", FishBoat = false,
+		FishBoatSpot = false, FishBoatCustom = nil, FishSellAuto = false, FishSellAt = 45,
+		FishSellReturn = true, FishSellCommon = true, FishSellRare = true, FishSellEpic = true,
+		FarmMode = "Mine", Mine = false, MineSite = "cave", RedZone = "all",
+		MinePreset = "balanced", FastMineAnim = false, MineSpeedPct = 100, MineJitterMs = 120,
+		MineNodeDelayMs = 280, MineSmoothTurn = true, MineRandomBreak = true, MineNaturalPick = true,
+		MineRareFirst = false, MineRareFirstOrig = false, MineWalkBetween = true, PickTarget = 0,
+		AutoForge = false, AvoidPlayers = true, AvoidRadius = 35, ResetWhenFull = false,
+		MineWatch = true, MineWatchStill = 15, MineWatchRecover = true, MineWatchReset = false,
+		Ores = DefaultOres,
+		DayLoop = false, DayTrap = false, DayHerb = false, DayGrave = false, DayEle = false,
+		Trap = false, Herb = false, Herb_basil = true, Herb_chili = true, Herb_mushroom = true,
+		Herb_turmeric = true, WoodLead = 0, Grave = false, GraveSkipCheap = false, Elephant = false,
+		Wood = false, WoodDelayMs = 400, WoodJitterMs = 35, Sweep = false, SweepDelayMs = 450,
+		Rice = false, RiceClaim = true, RicePlant = true, RiceHarvest = true, RiceBuySeeds = true,
+		SeedBuy = 25, RiceDelayMs = 250, Train = false, TrainLine = "Auto", TrainStrength = false,
+		TrainDurability = false, TrainAgility = false, TrainStamina = false, TrainPromote = true,
+		TrainQuest = true, TrainRestAt = 60, TrainRestTo = 8,
+		AutoBuyGear = false, MoneyKeepK = 2, BuyAmmoPacks = 2, BuyTrapQty = 5, BuyRiceQty = 15,
+		BuyWaterQty = 15, FoodBuyQty = 15, NoSell = {}, SellWhenFull = true, AutoSell = false,
+		SellEvery = 90, AutoDaily = true, UsedCodes = DefaultUsedCodes, RedeemedCodes = {},
+		MerchantAuto = false, MerchantThreshold = 1000000,
+		AutoEat = true, AutoBuyFood = false, WalkBoost = 16, EatBelow = 70, DrinkBelow = 60,
+		HorseRide = true, HorseSkin = "demon", HorseSkinFxOnly = false, TravelMode = "tween",
+		TweenSpeed = 50, DragonWater = true, RespawnBack = true, HorseBoost = true,
+		HorseSpeed = 100, HorseMinDist = 120, PreferredSpawnTown = "", BoatWarp = true,
+		BoatBoost = true, BoatSpeed = 170, HideUsername = true, NoRain = true, WarpNearCheck = true,
+		AdminHop = true, AntiAFK = true, UIScaleAuto = true,
+		AimOn = false, AimWho = "Animals", AimPlayers = false, AimAnimals = true, AimWhen = "Hold",
+		AimPart = "Head", AimVis = true, AimGuard = true, AimCircle = true, AimFov = 150,
+		AimDist = 200, AimSmooth = 0,
+		InfStamina = true, Sprint = true, FakeName = true, FakeNameText = "สคริปขี้กาก",
+		RainbowName = false, RainbowBorder = false, RainbowSpeed = 6, Fullbright = false,
+		NoBlur = false, CustomFOV = false, ViewFOV = 80, UnlockZoom = true, MaxZoom = 120,
+		ESPDist = 400, ESPHunt = false, ESPTiger = false, ESPCroc = false, ESPBoss = false,
+		ESPOre = false, ESPHerb = false, ESPTree = false, ESPNpc = false, ESPPlayer = false,
+		ESPPlayerDist = 1500, BoostFPS = false, MenuToggleKeyName = "RightShift",
+	}
+
+	local RUN_TOGGLES = {
+		"Mine", "Wood", "Rice", "Sweep", "Train", "AutoFish", "FishBoat",
+		"Trap", "Herb", "Grave", "Elephant", "DayLoop",
+		"HuntBoar", "HuntTiger", "CrocFight", "HuntPreta",
+		"TrainStrength", "TrainDurability", "TrainAgility", "TrainStamina",
+	}
+	local RUN_TOGGLE_SET = {}
+	for _, k in ipairs(RUN_TOGGLES) do RUN_TOGGLE_SET[k] = true end
+
+	local function resetRunToggles()
+		for _, k in ipairs(RUN_TOGGLES) do S.Cfg[k] = false end
+	end
+
+	local function copyVal(v)
+		if type(v) ~= "table" then return v end
+		local copy = {}
+		for ik, iv in pairs(v) do copy[ik] = copyVal(iv) end
+		return copy
+	end
+
+	S.Defaults = Defaults
+	for k, v in pairs(Defaults) do S.Cfg[k] = copyVal(v) end
+
+	S.MineKeepOres = {
+		leklai = false, nagagem = false, sapphire = false, ruby = false, chad = false,
+		emerald = false, diamond = false, gold = false, iron = false, copper = false,
+	}
+
+	S.MinePresets = {
+		legit    = { FastMineAnim = false, MineSpeedPct = 100, MineJitterMs = 200, MineNodeDelayMs = 520, MineSmoothTurn = true,  MineRandomBreak = true,  MineNaturalPick = true  },
+		balanced = { FastMineAnim = false, MineSpeedPct = 100, MineJitterMs = 120, MineNodeDelayMs = 280, MineSmoothTurn = true,  MineRandomBreak = true,  MineNaturalPick = true  },
+		fast     = { FastMineAnim = true,  MineSpeedPct = 135, MineJitterMs = 30,  MineNodeDelayMs = 90,  MineSmoothTurn = false, MineRandomBreak = false, MineNaturalPick = false },
+	}
+
+	function S.applyMinePreset(id)
+		local p = S.MinePresets[id]
+		S.Cfg.MinePreset = id
+		if p then
+			for k, v in pairs(p) do S.Cfg[k] = v end
+		end
+		S.save()
+	end
+
+	local function applyDecodedConfig(dec, skipPersonalCodes)
+		local applied = 0
+		if type(dec) ~= "table" then return 0 end
+		for k, v in pairs(dec) do
+			if k == "_KeepOres" and type(v) == "table" then
+				for okk, ov in pairs(v) do
+					if S.MineKeepOres[okk] ~= nil then S.MineKeepOres[okk] = (ov == true) end
+				end
+			elseif S.Defaults[k] ~= nil and not (skipPersonalCodes and (k == "UsedCodes" or k == "RedeemedCodes")) then
+				if type(S.Defaults[k]) == "table" and type(v) == "table" then
+					local dst = {}
+					if k == "NoSell" then
+						for _, item in ipairs(v) do table.insert(dst, item) end
+						for kk, vv in pairs(v) do if type(kk) == "string" then dst[kk] = vv end end
+					else
+						for dk, dv in pairs(S.Defaults[k]) do dst[dk] = dv end
+						for kk, vv in pairs(v) do dst[kk] = vv end
+					end
+					S.Cfg[k] = dst
+					applied = applied + 1
+				elseif type(v) == type(S.Defaults[k]) or k == "PickTarget" then
+					S.Cfg[k] = v
+					applied = applied + 1
+				end
+			end
+		end
+		return applied
+	end
+
+	local function applySideEffects()
+		if S.QoL then
+			if type(S.QoL.applyHorseSkin) == "function" then pcall(S.QoL.applyHorseSkin) end
+			if type(S.QoL.applySmoothMode) == "function" then pcall(S.QoL.applySmoothMode, S.Cfg.BoostFPS == true) end
+		end
+		if S.VUI and type(S.VUI.refreshAll) == "function" then
+			pcall(S.VUI.refreshAll, true)
+		end
+	end
+
+	local CFG_PATH = "VEXORA/suwana_cfg.json"
+	function S.save()
+		pcall(function()
+			local payload = {}
+			for k, v in pairs(S.Cfg) do payload[k] = v end
+			payload._KeepOres = S.MineKeepOres
+			Exec.writeFileSafe(CFG_PATH, HttpService:JSONEncode(payload))
+		end)
+	end
+
+	function S.load()
+		local raw = Exec.readFileSafe(CFG_PATH)
+		if not raw then return end
+		local ok, dec = pcall(function() return HttpService:JSONDecode(raw) end)
+		if not ok or type(dec) ~= "table" then return end
+		applyDecodedConfig(dec, false)
+		resetRunToggles()
+	end
+
+	function S.exportConfig()
+		local cfgOut = {}
+		for k, v in pairs(S.Cfg) do
+			if k ~= "UsedCodes" and k ~= "RedeemedCodes" then
+				cfgOut[k] = RUN_TOGGLE_SET[k] and false or copyVal(v)
+			end
+		end
+		local payload = { v = 1, hub = "KIGAK_SUWANA", cfg = cfgOut, keepOres = copyVal(S.MineKeepOres) }
+		local ok, jsonStr = pcall(function() return HttpService:JSONEncode(payload) end)
+		if not ok or type(jsonStr) ~= "string" then return nil end
+		return "KIGAK1:" .. Exec.b64Encode(jsonStr)
+	end
+
+	function S.importConfig(rawStr)
+		local s = tostring(rawStr or ""):gsub("^%s+", ""):gsub("%s+$", "")
+		if s == "" then return false, "กรุณาวางโค้ด Config ก่อน" end
+		local jsonStr = s
+		if string.sub(s, 1, 8) == "KIGAK1:" then
+			jsonStr = Exec.b64Decode(string.sub(s, 9))
+		end
+		local ok, dec = pcall(function() return HttpService:JSONDecode(jsonStr) end)
+		if not ok or type(dec) ~= "table" then return false, "รูปแบบโค้ด Config ไม่ถูกต้อง" end
+		if S.Travel and type(S.Travel.stop) == "function" then pcall(S.Travel.stop, true) end
+		local cfgTbl = (type(dec.cfg) == "table") and dec.cfg or dec
+		local oresTbl = (type(dec.keepOres) == "table") and dec.keepOres or dec._KeepOres
+		local count = applyDecodedConfig(cfgTbl, true)
+		if type(oresTbl) == "table" then
+			for okk, ov in pairs(oresTbl) do
+				if S.MineKeepOres[okk] ~= nil then S.MineKeepOres[okk] = (ov == true) end
+			end
+		end
+		if count == 0 then return false, "ไม่พบค่าตั้งค่าที่ใช้งานได้ในโค้ดนี้" end
+		resetRunToggles()
+		S.save()
+		applySideEffects()
+		return true, count
+	end
+
+	function S.resetConfig(preserveCodes)
+		if S.Travel and type(S.Travel.stop) == "function" then pcall(S.Travel.stop, true) end
+		local savedUsed = (preserveCodes ~= false) and copyVal(S.Cfg.UsedCodes) or nil
+		local savedRedeemed = (preserveCodes ~= false) and copyVal(S.Cfg.RedeemedCodes) or nil
+		for k, v in pairs(S.Defaults) do S.Cfg[k] = copyVal(v) end
+		if savedUsed then S.Cfg.UsedCodes = savedUsed end
+		if savedRedeemed then S.Cfg.RedeemedCodes = savedRedeemed end
+		for okk in pairs(S.MineKeepOres) do S.MineKeepOres[okk] = false end
+		resetRunToggles()
+		S.save()
+		if S.VUI and type(S.VUI.setStatus) == "function" then pcall(S.VUI.setStatus, "พร้อมใช้งาน") end
+		applySideEffects()
+		return true
+	end
+	S.load()
+end
+
+-- =========================================================================
+-- 3. THEME & OBSIDIAN CHROME STATUS / TOAST FACADE (S.VUI)
+-- =========================================================================
+;(function()
+	local VUI = S.VUI
+	VUI.Theme = {
+		WindowBg      = Color3.fromRGB(13, 14, 18),
+		SidebarBg     = Color3.fromRGB(11, 12, 16),
+		PanelBg       = Color3.fromRGB(19, 21, 27),
+		CardHeaderBg  = Color3.fromRGB(24, 26, 34),
+		ControlBg     = Color3.fromRGB(26, 28, 36),
+		ControlHover  = Color3.fromRGB(36, 40, 50),
+		DropdownBg    = Color3.fromRGB(18, 20, 25),
+		Border        = Color3.fromRGB(42, 46, 58),
+		ControlBorder = Color3.fromRGB(60, 66, 82),
+	}
+end)()
+
+-- =========================================================================
+-- 4. ROUND LOGO + AUTO SPEAKER (รวมไว้ให้เรียบร้อย)
+-- =========================================================================
+;(function()
+	local TextChatService = game:GetService("TextChatService")
+
+	-- เปลี่ยนเลขตรงนี้เป็น Asset ID ของรูปภาพจริง (ห้ามใช้ชื่อไฟล์เปล่า)
+	local CIRCLE_IMAGE_ID = "rbxassetid:128375902969437//
+
+	S.Cfg.AutoSpeak = S.Cfg.AutoSpeak or false
+	S.Cfg.SpeakText = S.Cfg.SpeakText or "สวัสดีครับ"
+	S.Cfg.SpeakDelay = S.Cfg.SpeakDelay or 5
+
+	S.Speak = {}
+	function S.Speak.say(msg)
+		msg = tostring(ms
